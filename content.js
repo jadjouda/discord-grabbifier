@@ -389,7 +389,7 @@
   const accountList = h('ul', { ariaLabel: 'Linked accounts' });
 
   const collectTab = h('section', { id: 'collect' },
-    h('label', { className: 'field', htmlFor: 'person', textContent: 'Exact username or user ID' }), person,
+    h('label', { className: 'field', htmlFor: 'person', textContent: 'Username or user ID' }), person,
     h('div', { className: 'row' }, recent, people, pick),
     h('label', { className: 'field', textContent: 'From / to (optional)' }),
     h('div', { className: 'row' }, from, to),
@@ -770,7 +770,7 @@
     for (const [channel, waiting] of missing) {
       const ids = [...waiting.keys()].sort((a, b) => (a < b ? -1 : 1));
       while (ids.length) {
-        say(`Loading replied-to messages: ${done.toLocaleString()} of ${total.toLocaleString()}…\nStop skips the rest and saves.`, done / total);
+        say(`${done.toLocaleString()} of ${total.toLocaleString()} replied-to messages`, done / total);
         let messages;
         try {
           messages = await api('GET', `/channels/${channel}/messages?limit=100&after=${ids[0] - 1n}`);
@@ -848,8 +848,9 @@
         if (recentPages.length > 21) recentPages.shift();
         const [from] = recentPages;
         const minutes = Math.ceil((Date.now() - from.at) / (entries.length - from.count) * (total - entries.length) / 60000);
-        say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}${team ? ` with ${[...accounts.values()].filter(a => a.busy).length} of ${accounts.size} accounts` : ''}…${solo}` +
-          (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left. Discord's waits: ${Math.min(100, Math.round(held / (Date.now() - started) * 100))}% of the time.` : ''), total ? entries.length / total : undefined);
+        const waits = Math.min(100, Math.round(held / (Date.now() - started) * 100)); // shown only when it explains a slow grab
+        say(`${entries.length.toLocaleString()} ${total ? `of ${total.toLocaleString()}` : 'messages'}${team ? ` with ${[...accounts.values()].filter(a => a.busy).length} of ${accounts.size} accounts` : ''}${solo}` +
+          (entries.length >= 100 && minutes > 0 ? `\n${minutes} min left${waits >= 10 ? `, ${waits}% spent waiting on Discord` : ''}` : ''), total ? entries.length / total : undefined);
       };
       const oneToOne = scope.recipients?.length === 1; // other accounts cannot see these
       const main = current;

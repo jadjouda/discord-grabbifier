@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Discord Grabbifier",
-  "version": "1.11.0",
+  "version": "1.11.1",
   "description": "Grab one person's Discord messages into a document, or delete your own.",
   "minimum_chrome_version": "111",
   "content_scripts": [

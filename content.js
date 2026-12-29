@@ -43,12 +43,25 @@
 
   // ---- Discord API ----
   let job = null; // AbortController of the running job
+  // Chrome fires a hidden or covered tab's timers as rarely as once a minute, but not a worker's. Whichever is first ends the wait.
+  let ticker = null, ticks = 0;
+  try { ticker = new Worker(URL.createObjectURL(new Blob(['onmessage = ({ data: [id, ms] }) => setTimeout(() => postMessage(id), ms)']))); }
+  catch { /* the page forbids workers: the normal timer still works */ }
   const sleep = ms => new Promise((resolve, reject) => {
-    const { signal } = job;
+    const { signal } = job, id = ++ticks;
     if (signal.aborted) return reject(signal.reason);
-    const onAbort = () => { clearTimeout(timer); reject(signal.reason); };
-    const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
-    signal.addEventListener('abort', onAbort, { once: true });
+    const end = settle => {
+      clearTimeout(timer);
+      ticker?.removeEventListener('message', onTick);
+      signal.removeEventListener('abort', onAbort);
+      settle();
+    };
+    const onAbort = () => end(() => reject(signal.reason));
+    const onTick = e => { if (e.data === id) end(resolve); };
+    const timer = setTimeout(() => end(resolve), ms);
+    ticker?.addEventListener('message', onTick);
+    ticker?.postMessage([id, ms]);
+    signal.addEventListener('abort', onAbort);
   });
 
   class ApiError extends Error {
@@ -58,10 +71,11 @@
     }
   }
 
-  // Wait only as long as Discord's rate-limit headers ask. Without headers, use the fixed pause. Each refusal adds a delay, and each success takes a little back. Kept per account.
-  const pause = (fixed, { limits, slowdown } = current) => {
+  // Wait only as long as Discord's rate-limit headers ask. Without headers, keep requests the fixed time apart. Each refusal adds a delay, and each success takes a little back. Kept per account.
+  let held = 0; // how long Discord has made this job wait, in ms
+  const pause = (fixed, { limits, slowdown, asked } = current) => {
     const left = limits?.get('x-ratelimit-remaining'), reset = Number(limits?.get('x-ratelimit-reset-after'));
-    const wait = left == null || !(reset >= 0) ? fixed : Number(left) > 0 ? 250 : Math.max(250, reset * 1000);
+    const wait = left == null || !(reset >= 0) ? Math.max(250, fixed - (Date.now() - asked)) : Number(left) > 0 ? 250 : Math.max(250, reset * 1000);
     return sleep(wait + slowdown);
   };
 
@@ -70,22 +84,24 @@
       job.signal.throwIfAborted();
       if (!account) throw new Error('Not connected yet. Log in, reload this Discord tab and try again.');
       let res;
+      account.asked = Date.now();
       try {
         res = await realFetch(`/api/v9${path}`, { method, headers: { Authorization: account.token }, signal: job.signal });
       } catch (err) {
         job.signal.throwIfAborted();
-        if (++failures > 5) throw err;
+        if (++failures > 12) throw err; // about 2.5 minutes offline
         await sleep(2000 * failures);
         continue;
       }
       account.limits = res.headers;
-      if (res.ok && res.status !== 202) account.slowdown *= 0.97;
+      if (res.ok && res.status !== 202) account.slowdown *= 0.9;
       if (res.status === 204) return null;
       const body = await res.json().catch(() => null);
       if (res.status === 429 || res.status === 202) { // slow down, or search index still being built
         const seconds = body?.retry_after || Number(res.headers.get('retry-after')) || 3;
         if (res.status === 429) {
-          account.slowdown += 500;
+          if (res.headers.get('x-ratelimit-scope') !== 'shared') account.slowdown += 500; // shared: caused by everyone, so going slower does not help
+          held += seconds * 1000;
           console.info(`Grabbifier: Discord asked to wait ${seconds}s (${res.headers.get('x-ratelimit-scope') ?? 'no scope'}), extra delay now ${Math.round(account.slowdown)}ms`);
         }
         await sleep(seconds * 1000 + 250);
@@ -112,7 +128,7 @@
         .filter(m => m.author.id === authorId);
       if (!hits.length) {
         // Discord sometimes returns an empty page while more results exist.
-        if (!data.total_results || ++empty > 3) {
+        if (!data.total_results || ++empty > 8) {
           if (data.total_results) throw new Error(`Discord stopped returning results with about ${data.total_results} left. Try again later.`);
           return;
         }
@@ -381,12 +397,14 @@
   async function run(task) {
     if (job) return;
     job = new AbortController();
+    held = 0;
     for (const account of accounts.values()) account.slowdown = 0;
     refresh();
     try { await task(); }
     catch (err) { say(err.message); }
     finally { job = null; refresh(); }
   }
+  window.addEventListener('discord-grabbifier-busy', e => { if (job) e.preventDefault(); }); // background.js then holds back an update
   window.addEventListener('beforeunload', e => { if (job) e.preventDefault(); });
 
   // ---- Delete my messages ----
@@ -675,6 +693,7 @@
     const entries = [];
     let problem = '', team = null, solo = '';
     try {
+      const started = Date.now();
       const recentPages = [{ at: Date.now(), count: 0 }]; // the time left follows the last 20 pages
       let total = 0;
       const add = ({ hits, threads, left }) => {
@@ -694,7 +713,7 @@
         const [from] = recentPages;
         const minutes = Math.ceil((Date.now() - from.at) / (entries.length - from.count) * (total - entries.length) / 60000);
         say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}${team ? ` with ${team.length} accounts` : ''}…${solo}` +
-          (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left` : ''), total ? entries.length / total : undefined);
+          (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left. Discord's waits: ${Math.min(100, Math.round(held / (Date.now() - started) * 100))}% of the time.` : ''), total ? entries.length / total : undefined);
       };
       const oneToOne = scope.recipients?.length === 1; // other accounts cannot see these
       if (accounts.size > 1 && split.checked && !oneToOne) {

@@ -1,6 +1,8 @@
 (() => {
-  const makeRtf = DMT_rtf;
+  const makeRtf = DMT_rtf, ai = DMT_ai, makeZip = DMT_zip;
   delete window.DMT_rtf;
+  delete window.DMT_ai;
+  delete window.DMT_zip;
   const realFetch = window.fetch;
 
   // ---- Sign-in: reuse the header Discord's own page sends. Kept in this tab only, sent only to discord.com. ----
@@ -247,13 +249,14 @@
     #panel { width: 348px; max-height: calc(100vh - 32px); display: flex; flex-direction: column; overflow: hidden;
       background: #18191e; border: 1px solid var(--line); border-radius: 18px; box-shadow: 0 24px 60px #000b, 0 2px 8px #0006; animation: open .18s cubic-bezier(.2, .8, .3, 1); }
     @keyframes open { from { opacity: 0; transform: translateY(-8px) scale(.98); } }
-    button, input, select { font: inherit; color: inherit; border-radius: 10px; border: 1px solid transparent; padding: 10px 12px; transition: background .12s, border-color .12s; }
+    button, input, select, textarea { font: inherit; color: inherit; border-radius: 10px; border: 1px solid transparent; padding: 10px 12px; transition: background .12s, border-color .12s; }
     button { cursor: pointer; background: var(--field); border-color: var(--line); font-weight: 500; }
     button:hover:enabled { background: #30333b; } button:active:enabled { transform: scale(.98); }
-    button:disabled, select:disabled, input:disabled { opacity: .45; cursor: default; }
+    button:disabled, select:disabled, input:disabled, textarea:disabled { opacity: .45; cursor: default; }
     :focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
-    input:not([type=checkbox]), select { width: 100%; background: var(--field); border-color: #6f737f; }
-    input:not([type=checkbox]):focus { border-color: var(--gold); outline: 0; } input::placeholder { color: #989ca8; }
+    input:not([type=checkbox]), select, textarea { width: 100%; background: var(--field); border-color: #6f737f; }
+    input:not([type=checkbox]):focus { border-color: var(--gold); outline: 0; } textarea { resize: vertical; min-height: 84px; } footer a { width: 100%; font-size: 13px; color: var(--gold); }
+    input::placeholder, textarea::placeholder { color: #989ca8; }
     input[type=checkbox] { margin: 0; width: 17px; height: 17px; flex: none; accent-color: var(--gold); }
     .main, .danger { width: 100%; font-weight: 650; border: 0; padding: 12px; color: var(--ink); }
     .main { background: var(--gold); } .main:hover:enabled { background: #ffd866; }
@@ -300,7 +303,8 @@
   };
   const stop = h('button', { textContent: 'Stop', hidden: true, onclick: () => job?.abort(new Error('Stopped.')) });
 
-  const footer = h('footer', { hidden: true }, bar, status, stop);
+  const again = h('a', { hidden: true, textContent: 'AI file missing? Save it again' });
+  const footer = h('footer', { hidden: true }, bar, status, stop, again);
 
   const list = h('div', { id: 'list', hidden: true });
   const count = h('button', { className: 'main', hidden: true, textContent: 'Count my messages' });
@@ -325,9 +329,13 @@
     h('label', { className: 'field', textContent: 'From / to (optional)' }),
     h('div', { className: 'row' }, from, to),
     h('label', { className: 'check' }, split, splitNote), save);
+  const numbers = h('textarea', { id: 'numbers', placeholder: 'G-KXQT: 12, 40, 97', spellcheck: false });
+  const around = h('button', { className: 'main', textContent: 'Get messages around them', disabled: true });
+  const contextTab = h('section', { id: 'context', hidden: true },
+    h('label', { className: 'field', htmlFor: 'numbers', textContent: 'Message numbers from your AI' }), numbers, around);
   const deleteTab = h('section', { id: 'delete', hidden: true },
     list, count, confirmBox);
-  const tabs = [['Grab messages', collectTab], ['Delete mine', deleteTab]].map(([textContent, section]) => {
+  const tabs = [['Grab', collectTab], ['Get context', contextTab], ['Delete mine', deleteTab]].map(([textContent, section]) => {
     const tab = h('button', { textContent, role: 'tab', onclick: () => { showTab(section); if (section === deleteTab && list.hidden) run(loadPlaces); } });
     tab.section = section;
     return tab;
@@ -339,7 +347,7 @@
   const panel = h('div', { id: 'panel', hidden: true, role: 'dialog', ariaLabel: 'Discord Grabbifier' },
     h('header', {}, drawIcon(undefined, '#fff'), h('h2', { textContent: 'Grabbifier' }),
       h('button', { id: 'close', textContent: '×', ariaLabel: 'Close', onclick: () => { panel.hidden = true; } })),
-    h('nav', { role: 'tablist' }, ...tabs), collectTab, deleteTab, footer);
+    h('nav', { role: 'tablist' }, ...tabs), collectTab, contextTab, deleteTab, footer);
   showTab(collectTab);
   root.append(panel);
   // Sent by background.js when the toolbar icon is clicked. Cancelling the event tells it the panel is here.
@@ -356,9 +364,10 @@
   const resetConfirm = () => { counted = null; confirmBox.hidden = true; confirmText.value = ''; refresh(); };
   function refresh() {
     const busy = Boolean(job);
-    for (const el of [count, recent, people, pick, person, from, to, confirmText, ...boxes()]) el.disabled = busy;
+    for (const el of [count, recent, people, pick, person, from, to, numbers, confirmText, ...boxes()]) el.disabled = busy;
     del.disabled = busy || !counted || confirmText.value.trim() !== 'DELETE';
     save.disabled = busy || !person.value.trim();
+    around.disabled = busy || !numbers.value.trim();
     split.disabled = busy;
     split.hidden = accounts.size < 2;
     splitNote.textContent = accounts.size < 2 ? '1 account linked. To go faster, switch to your other accounts in Discord. Each one links itself.' :
@@ -366,7 +375,7 @@
     stop.hidden = !busy;
     panel.classList.toggle('busy', busy);
   }
-  confirmText.oninput = person.oninput = refresh;
+  confirmText.oninput = person.oninput = numbers.oninput = refresh;
   refresh();
 
   async function run(task) {
@@ -632,7 +641,29 @@
     return { id: BigInt(id), text: original && `${nameOf(original.author)}: ${messageText(original)}`, url: `https://discord.com/channels/${guild}/${channel}/${id}` };
   };
 
+  const fileName = name => name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120);
+  const download = (blob, name) => {
+    const a = h('a', { href: URL.createObjectURL(blob), download: name });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  };
+
+  // Which message each number means, kept in this browser so numbers still work after a refresh. Holds IDs and channel names, no messages.
+  const grabs = (mode, action) => new Promise((resolve, reject) => {
+    const opening = indexedDB.open('grabbifier', 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore('grabs');
+    opening.onerror = () => reject(opening.error);
+    opening.onsuccess = () => {
+      const transaction = opening.result.transaction('grabs', mode);
+      const request = action(transaction.objectStore('grabs'));
+      transaction.oncomplete = () => { opening.result.close(); resolve(request.result); };
+      transaction.onabort = () => { opening.result.close(); reject(transaction.error); };
+    };
+  });
+  const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(4)), n => 'BCDFGHJKLMNPQRSTVWXZ'[n % 20]).join('');
+
   save.onclick = () => run(async () => {
+    again.hidden = true;
     if (from.value && to.value && from.value > to.value) throw new Error('The "from" date is after the "to" date.');
     const after = from.value ? snowflakeAt(new Date(`${from.value}T00:00`)) : undefined;
     const end = to.value ? snowflakeAt(new Date(`${to.value}T24:00`)) : undefined; // includes the whole "to" day
@@ -704,10 +735,85 @@
     const note = problem ? `\nIncomplete: ${problem}` : '';
     const blob = makeRtf(`Messages from ${target.name}`,
       `${scope.name}${range}\n${entries.length.toLocaleString()} messages, oldest first. Saved ${new Date().toLocaleString()}.${note}`, entries);
-    const url = URL.createObjectURL(blob);
-    h('a', { href: url, download: `${target.name} - ${scope.name}${range}`.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) + '.rtf' }).click();
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
-    say(`Grabbed ${entries.length.toLocaleString()} messages to your downloads.${solo}${note}`);
+    const name = fileName(`${target.name} - ${scope.name}${range}`);
+    download(blob, `${name}.rtf`);
+    const code = newCode();
+    const files = ai.parts(`Discord messages from ${target.name} in ${scope.name}${range}. Grab code: G-${code}${note}`, code, entries);
+    const single = files.length === 1;
+    const aiFile = single ? new Blob([files[0][1]], { type: 'text/plain' }) : await makeZip(files);
+    const aiName = `${name} - AI.${single ? 'txt' : 'zip'}`;
+    download(aiFile, aiName);
+    // Chrome asks before a page saves a second file. This link still works if that was refused or missed.
+    again.onclick = e => { e.preventDefault(); download(aiFile, aiName); };
+    again.href = '#';
+    again.hidden = false;
+    let memory = '';
+    try {
+      const refs = entries.map(e => e.url.split('/').slice(-2)); // [channel ID, message ID]
+      const places = new Map(entries.map((e, i) => [refs[i][0], e.place]));
+      await grabs('readwrite', store => store.put({ refs, places }, code));
+    } catch (err) {
+      memory = `\nGet context will not work for this grab: ${err.message}`;
+    }
+    say(`Grabbed ${entries.length.toLocaleString()} messages to your downloads.${solo}${note}${memory}`);
+  });
+
+  // ---- Get the conversation around chosen messages ----
+  around.onclick = () => run(async () => {
+    again.hidden = true;
+    const asked = ai.parse(numbers.value);
+    if (!asked.length) throw new Error('Paste the grab code and numbers, like G-KXQT: 12, 40, 97');
+    const known = new Map(), wanted = [], problems = [];
+    for (const [code, n] of asked) {
+      if (!known.has(code)) {
+        const grab = await grabs('readonly', store => store.get(code));
+        if (!grab) problems.push(`This browser has no grab G-${code}.`);
+        known.set(code, grab && { ...grab, numberOf: new Map(grab.refs.map(([, id], i) => [id, i + 1])) });
+      }
+      const grab = known.get(code), ref = grab?.refs[n - 1];
+      if (ref) wanted.push({ code, n, grab, channel: ref[0], id: ref[1] });
+      else if (grab) problems.push(`G-${code} has no message ${n}.`);
+    }
+    wanted.sort((a, b) => a.code.localeCompare(b.code) || a.channel.localeCompare(b.channel) || a.n - b.n);
+    const blocks = [];
+    try {
+      for (const [i, { code, n, grab, channel, id }] of wanted.entries()) {
+        say(`Getting ${i + 1} of ${wanted.length}…`, i / wanted.length);
+        let messages;
+        try {
+          messages = await api('GET', `/channels/${channel}/messages?around=${id}&limit=21`);
+        } catch (err) {
+          if (!(err instanceof ApiError) || err.status === 401) throw err;
+          problems.push(`G-${code} ${n}: ${err.message}`);
+          continue;
+        }
+        messages.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+        if (!messages.some(m => m.id === id)) problems.push(`G-${code} ${n} was deleted.`);
+        let block = blocks.at(-1);
+        // Neighbouring messages share one block, so nothing is repeated.
+        if (!block || block.code !== code || block.channel !== channel || !messages.length || BigInt(messages[0].id) > block.last) {
+          block = { code, channel, asked: [], seen: {}, last: 0n, text: '' };
+          blocks.push(block);
+        }
+        block.asked.push(n);
+        for (const m of messages) {
+          if (BigInt(m.id) <= block.last) continue;
+          const reply = replyOf(m, '');
+          if (reply) reply.text ??= 'a message Discord did not include';
+          block.text += ai.line({ id: m.id, n: grab.numberOf.get(m.id), who: nameOf(m.author), place: grab.places.get(channel), text: messageText(m), reply }, block.seen);
+          block.last = BigInt(m.id);
+        }
+        await pause(1000);
+      }
+    } catch (err) {
+      problems.push(`Incomplete: ${err.message}`); // keep what was collected so far
+    }
+    const note = problems.map(p => `\n${p}`).join('');
+    if (!blocks.length) return say(note.trim());
+    download(new Blob([`Discord conversations around the chosen messages, up to 10 messages before and after each.${note}\n${ai.DATA}\n`,
+      ...blocks.map(b => `\n######## Around G-${b.code}: ${b.asked.join(', ')} ########\n${b.text}`)], { type: 'text/plain' }),
+      `Context ${[...new Set(blocks.map(b => `G-${b.code}`))].join(' ')}.txt`);
+    say(`Saved the messages around ${blocks.reduce((sum, b) => sum + b.asked.length, 0)} of ${asked.length} numbers to your downloads.${note}`);
   });
 
   person.onkeydown = e => { if (e.key === 'Enter' && !save.disabled) save.click(); };

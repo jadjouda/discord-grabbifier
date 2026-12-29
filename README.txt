@@ -9,3 +9,5 @@ Update: after the files in this folder change, click the Grabbifier icon once. I
 - Keep the Discord tab open and visible while it works.
 - If a username isn't found, use the ID: Discord Settings > Advanced > Developer Mode, then right-click the person > Copy User ID.
 - Your Discord logins are sent only to discord.com. Linked ones are kept in that tab's own storage, which the browser clears when the tab closes.
+- Each grab saves two files: an .rtf to read, and an "AI" .txt (or a .zip of parts when it is long) to upload to an AI chat.
+- To see the conversation around some messages, paste the AI's numbers into Get context, like G-KXQT: 12, 40, 97. This works in the browser that made the grab.

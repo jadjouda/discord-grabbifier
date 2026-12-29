@@ -6,19 +6,61 @@
   const realFetch = window.fetch;
 
   // ---- Sign-in: reuse the header Discord's own page sends. Kept in this tab only, sent only to discord.com. ----
-  const accounts = new Map(); // every account used in this tab, by user ID
+  const accounts = new Map(); // by user ID, only logins Discord has confirmed
   let current = null; // the one Discord is using now
-  const signedIn = value => {
-    const token = String(value), id = token.split('.')[0]; // a token starts with its user's ID
-    const isNew = accounts.get(id)?.token !== token;
-    if (isNew) accounts.set(id, { token, limits: null, slowdown: 0 });
-    current = accounts.get(id);
-    if (isNew) { remember(); refresh(); }
-  };
-  // Linked accounts survive a reload, because Discord may reload when switching. The browser clears this when the tab closes.
+  // Linked logins survive a reload, because Discord may reload when switching. The browser clears this when the tab closes.
   const store = window.sessionStorage;
-  const remember = () => store.setItem('grabbifier-accounts', JSON.stringify([...accounts].map(([id, { token }]) => [id, token])));
-  for (const [id, token] of JSON.parse(store.getItem('grabbifier-accounts') ?? '[]')) accounts.set(id, { token, limits: null, slowdown: 0 });
+  const saved = new Set(JSON.parse(store.getItem('grabbifier-accounts') ?? '[]').flat().filter(token => token.includes('.'))); // before 1.10 this held [id, token] pairs
+  const remember = () => store.setItem('grabbifier-accounts', JSON.stringify([...saved]));
+  const checking = new Set(), refused = new Set();
+  let latest = null; // the login Discord used last
+
+  // For checks outside a job. Returns the response, whatever its status.
+  const ask = async (token, path) => {
+    for (let tries = 0; ; tries++) {
+      const res = await realFetch(`/api/v9${path}`, { headers: { Authorization: token } });
+      if (res.status !== 429 || tries === 3) return res;
+      await new Promise(resolve => setTimeout(resolve, (Number(res.headers.get('retry-after')) || 1) * 1000));
+    }
+  };
+  const unlink = account => {
+    accounts.delete(account.id);
+    saved.delete(account.token);
+    refused.add(account.token);
+    if (current === account) current = null;
+    remember();
+  };
+  // Discord also sends logins that failed or expired, so an account only counts once Discord says who it is.
+  async function link(token) {
+    if (checking.has(token) || refused.has(token)) return;
+    checking.add(token);
+    try {
+      const res = await ask(token, '/users/@me');
+      if (res.status === 401 || res.status === 403) {
+        refused.add(token);
+        saved.delete(token);
+      } else if (res.ok) {
+        const user = await res.json();
+        const known = accounts.get(user.id);
+        if (known) saved.delete(known.token); // signed in again: same account, new login
+        const account = Object.assign(known ?? { id: user.id, limits: null, slowdown: 0, here: null, note: '' }, { token, name: nameOf(user) });
+        accounts.set(user.id, account);
+        saved.add(token);
+        if (latest === token) current = account;
+        checkPlace();
+      }
+      remember();
+    } catch { /* offline: tried again the next time Discord uses this login */ }
+    finally { checking.delete(token); refresh(); }
+  }
+  const signedIn = value => {
+    const token = String(value ?? '');
+    if (!token.includes('.')) return;
+    latest = token;
+    const known = [...accounts.values()].find(a => a.token === token);
+    if (!known) link(token);
+    else if (known !== current) { current = known; checkPlace(); }
+  };
   const isApi = url => {
     try { const u = new URL(url, location.href); return u.origin === location.origin && u.pathname.startsWith('/api/'); }
     catch { return false; }
@@ -181,7 +223,7 @@
           if (up) part.low = BigInt(id) > part.low ? BigInt(id) : part.low;
           else part.high = BigInt(id) < part.high ? BigInt(id) : part.high;
         }
-        if (hits.length) onPage({ ...page, hits });
+        if (hits.length) onPage({ ...page, hits }, account);
         if (part.done || hits.length < page.hits.length) break;
       }
       part.done = true;
@@ -194,13 +236,15 @@
         if (!part) return;
         const side = part.up ? 'down' : 'up';
         part[side] = true;
+        account.busy = true;
         try { await walk(account, part, side === 'up'); }
         catch (err) {
           job.signal.throwIfAborted();
           failure = err;
           working = working.filter(a => a !== account);
+          Object.assign(account, { here: false, note: `stopped: ${err.message}` });
           return;
-        } finally { part[side] = false; }
+        } finally { part[side] = account.busy = false; showAccounts(); }
       }
     };
     while (todo.some(p => !p.done)) { // again if the only accounts on a part failed after the others had finished
@@ -294,6 +338,9 @@
     nav button[aria-selected=true] { background: var(--gold); color: var(--ink); font-weight: 650; }
     section { padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto; }
     label.field { font-size: 13px; font-weight: 600; margin-bottom: -6px; }
+    ul { list-style: none; margin: -4px 0 0; padding: 0; font-size: 13px; flex: none; } li { display: flex; gap: 8px; padding: 2px 0; }
+    li::before { content: '○'; color: var(--soft); } li.on::before { content: '●'; color: #5fd38a; }
+    li b { font-weight: 600; overflow-wrap: anywhere; } li span { flex: 1; text-align: right; color: var(--soft); }
     label.check { display: flex; gap: 10px; align-items: center; font-size: 13px; }
     .row { display: flex; gap: 8px; } .row > * { flex: 1; min-width: 0; padding: 8px; font-size: 13px; }
     #list { max-height: 236px; overflow: auto; background: var(--field); border: 1px solid var(--line); border-radius: 12px; padding: 6px; flex: none; }
@@ -338,13 +385,14 @@
   const to = h('input', { type: 'date', ariaLabel: 'To date (optional)' });
   const split = h('input', { type: 'checkbox', checked: true });
   const splitNote = h('span');
+  const accountList = h('ul', { ariaLabel: 'Linked accounts' });
 
   const collectTab = h('section', { id: 'collect' },
     h('label', { className: 'field', htmlFor: 'person', textContent: 'Exact username or user ID' }), person,
     h('div', { className: 'row' }, recent, people, pick),
     h('label', { className: 'field', textContent: 'From / to (optional)' }),
     h('div', { className: 'row' }, from, to),
-    h('label', { className: 'check' }, split, splitNote), save);
+    h('label', { className: 'check' }, split, splitNote), accountList, save);
   const numbers = h('textarea', { id: 'numbers', placeholder: 'G-KXQT: 12, 40, 97', spellcheck: false });
   const around = h('button', { className: 'main', textContent: 'Get messages around them', disabled: true });
   const contextTab = h('section', { id: 'context', hidden: true },
@@ -370,6 +418,7 @@
   window.addEventListener('discord-grabbifier-toggle', e => {
     e.preventDefault();
     panel.hidden = !panel.hidden;
+    checkPlace();
     if (!panel.hidden && !collectTab.hidden) person.focus();
   });
   // Discord moves focus to its chat box when it sees key presses.
@@ -385,14 +434,58 @@
     save.disabled = busy || !person.value.trim();
     around.disabled = busy || !numbers.value.trim();
     split.disabled = busy;
-    split.hidden = accounts.size < 2;
-    splitNote.textContent = accounts.size < 2 ? '1 account linked. To go faster, switch to your other accounts in Discord. Each one links itself.' :
-      `${accounts.size} accounts linked. Each grabs about ${accounts.size === 2 ? 'half' : `1/${accounts.size}`}.`;
+    showAccounts();
     stop.hidden = !busy;
     panel.classList.toggle('busy', busy);
   }
   confirmText.oninput = person.oninput = numbers.oninput = refresh;
   refresh();
+
+  // The list shows what Discord answered for each account, and during a grab what each one is really doing.
+  function showAccounts() {
+    const all = [...accounts.values()], able = all.filter(a => a.here).length, busy = all.filter(a => a.busy).length;
+    split.hidden = all.length < 2;
+    splitNote.textContent = busy ? `${busy} of ${all.length} linked accounts grabbing now.` :
+      !all.length ? 'Waiting for Discord to confirm your account…' :
+      all.length === 1 ? '1 account linked. To go faster, switch to your other accounts in Discord. Each one links itself.' :
+      all.some(a => a.here === null) ? `${all.length} accounts linked.` :
+      able < 2 ? `Only ${able} of ${all.length} linked accounts can grab here.` :
+      `${able} of ${all.length} linked accounts can grab here. Each takes about ${able === 2 ? 'half' : `1/${able}`}.`;
+    accountList.replaceChildren(...all.map(a => h('li', { className: a.busy || (!busy && a.here) ? 'on' : '' }, h('b', { textContent: a.name }), h('span', { textContent: a.note }))));
+  }
+  // Asks Discord, for each account, whether it can see the open server or chat.
+  let placeCheck = 0, checkedPlace = null;
+  const openPlace = () => {
+    const [, guild, channel] = location.pathname.match(/^\/channels\/(@me|\d+)(?:\/(\d+))?/) ?? [];
+    const isServer = Boolean(guild) && guild !== '@me';
+    return { guild, channel, isServer, key: isServer ? guild : channel };
+  };
+  async function checkPlace() {
+    if (job || panel.hidden) return;
+    const check = ++placeCheck, { guild, channel, isServer, key } = openPlace();
+    checkedPlace = key;
+    const all = [...accounts.values()];
+    for (const a of all) Object.assign(a, { here: null, note: isServer || channel ? 'checking…' : 'open a server to check' });
+    showAccounts();
+    if (!isServer && !channel) return;
+    await Promise.all(all.map(async a => {
+      let here = null, note = 'could not check';
+      try {
+        const res = await ask(a.token, isServer ? '/users/@me/guilds' : `/channels/${channel}`);
+        if (res.status === 401) return unlink(a);
+        const body = await res.json();
+        if (isServer && res.ok) here = body.some(g => g.id === guild);
+        else if (res.ok) here = body.type !== 1 || a === current; // one-to-one DMs are always grabbed by one account
+        else if (res.status === 403 || res.status === 404) here = false;
+        if (here !== null) note = here ? 'ready' : isServer ? 'not in this server' : 'cannot help in this chat';
+      } catch { /* offline */ }
+      if (check === placeCheck) Object.assign(a, { here, note });
+    }));
+    showAccounts();
+  }
+  const checkIfMoved = () => { if (openPlace().key !== checkedPlace) checkPlace(); };
+  window.navigation?.addEventListener('currententrychange', checkIfMoved);
+  for (const token of saved) link(token);
 
   async function run(task) {
     if (job) return;
@@ -402,7 +495,7 @@
     refresh();
     try { await task(); }
     catch (err) { say(err.message); }
-    finally { job = null; refresh(); }
+    finally { job = null; refresh(); checkIfMoved(); }
   }
   window.addEventListener('discord-grabbifier-busy', e => { if (job) e.preventDefault(); }); // background.js then holds back an update
   window.addEventListener('beforeunload', e => { if (job) e.preventDefault(); });
@@ -615,6 +708,7 @@
       e.stopPropagation();
       item.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true })); // closes Discord's menu
       panel.hidden = false;
+      checkPlace();
       if (job) return;
       showTab(collectTab);
       run(() => chooseAuthorOf(target)).then(() => { if (person.value) save.click(); });
@@ -696,7 +790,10 @@
       const started = Date.now();
       const recentPages = [{ at: Date.now(), count: 0 }]; // the time left follows the last 20 pages
       let total = 0;
-      const add = ({ hits, threads, left }) => {
+      const add = ({ hits, threads, left }, account) => {
+        account.grabbed += hits.length;
+        account.note = `${account.grabbed.toLocaleString()} grabbed`;
+        showAccounts();
         total ||= left ?? 0;
         target.name = nameOf(hits[0].author);
         for (const t of threads) channels.set(t.id, t.name);
@@ -712,39 +809,52 @@
         if (recentPages.length > 21) recentPages.shift();
         const [from] = recentPages;
         const minutes = Math.ceil((Date.now() - from.at) / (entries.length - from.count) * (total - entries.length) / 60000);
-        say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}${team ? ` with ${team.length} accounts` : ''}…${solo}` +
+        say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}${team ? ` with ${[...accounts.values()].filter(a => a.busy).length} of ${accounts.size} accounts` : ''}…${solo}` +
           (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left. Discord's waits: ${Math.min(100, Math.round(held / (Date.now() - started) * 100))}% of the time.` : ''), total ? entries.length / total : undefined);
       };
       const oneToOne = scope.recipients?.length === 1; // other accounts cannot see these
+      const main = current;
+      placeCheck++; // the grab's own findings replace a check still running
+      for (const a of accounts.values()) Object.assign(a, { grabbed: 0, note: a === main ? 'starting…' : 'not used' });
       if (accounts.size > 1 && split.checked && !oneToOne) {
         // Every account must see the same messages, or its share would have silent gaps.
-        const main = current;
         const stopAt = end ?? snowflakeAt(Date.now());
         say(`Checking ${accounts.size} accounts…`);
-        const counts = await Promise.all([...accounts].map(async ([id, account]) => {
+        const counts = await Promise.all([...accounts.values()].map(async account => {
+          account.note = 'checking…';
           try {
             return [account, (await search(scope, { author_id: target.id, max_id: stopAt, ...(after && { min_id: after }) }, account)).total_results];
           } catch (err) {
             if (account === main) throw err;
-            if (err.status === 401) { accounts.delete(id); remember(); } // logged out
+            job.signal.throwIfAborted();
+            if (err.status === 401) { unlink(account); solo = `\n${account.name} was logged out, so it was unlinked.`; }
+            account.note = [403, 404].includes(err.status) ? 'cannot search here' : err.message;
             return [account, -1];
           }
         }));
         job.signal.throwIfAborted();
         total = counts.find(([account]) => account === main)[1];
         const able = counts.filter(([, count]) => count >= total).map(([account]) => account);
-        const left = counts.length - able.length;
-        if (left) solo = `\n${left} of ${counts.length} accounts not used: logged out, or cannot see all of these messages.`;
+        for (const [account, count] of counts) {
+          account.here = count >= total;
+          if (account.here) account.note = 'starting…';
+          else if (count >= 0) account.note = `sees only ${count.toLocaleString()} of ${total.toLocaleString()} messages`;
+        }
+        if (able.length < accounts.size) solo += `\n${accounts.size - able.length} of ${accounts.size} accounts not used. The list above says why.`;
         if (able.length > 1 && total) {
           team = able;
           await splitGrab(scope, target.id, after, stopAt, total, team, add);
         }
       }
-      if (!team) for await (const page of oneToOne ? dmPages(scope, target.id, after, end) : pages(scope, target.id, 'asc', after, end && { max_id: end })) add(page);
+      if (!team) {
+        main.busy = true;
+        for await (const page of oneToOne ? dmPages(scope, target.id, after, end) : pages(scope, target.id, 'asc', after, end && { max_id: end })) add(page, main);
+      }
     } catch (err) {
       problem = err.message; // keep what was collected so far
       if (team) problem += ' Messages from parts of the period are missing.';
     }
+    for (const a of accounts.values()) a.busy = false;
     entries.sort((a, b) => (a.id < b.id ? -1 : 1));
     const grabbed = new Map(entries.map(e => [e.id, e.text]));
     for (const { reply } of entries) {

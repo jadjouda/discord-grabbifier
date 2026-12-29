@@ -1,10 +1,22 @@
 (() => {
-  const makeDocx = DMT_docx;
-  delete window.DMT_docx;
+  const makeRtf = DMT_rtf;
+  delete window.DMT_rtf;
   const realFetch = window.fetch;
 
-  // ---- Sign-in: reuse the header Discord's own page sends. Kept in this variable only, sent only to discord.com. ----
-  let token = null;
+  // ---- Sign-in: reuse the header Discord's own page sends. Kept in this tab only, sent only to discord.com. ----
+  const accounts = new Map(); // every account used in this tab, by user ID
+  let current = null; // the one Discord is using now
+  const signedIn = value => {
+    const token = String(value), id = token.split('.')[0]; // a token starts with its user's ID
+    const isNew = accounts.get(id)?.token !== token;
+    if (isNew) accounts.set(id, { token, limits: null, slowdown: 0 });
+    current = accounts.get(id);
+    if (isNew) { remember(); refresh(); }
+  };
+  // Linked accounts survive a reload, because Discord may reload when switching. The browser clears this when the tab closes.
+  const store = window.sessionStorage;
+  const remember = () => store.setItem('grabbifier-accounts', JSON.stringify([...accounts].map(([id, { token }]) => [id, token])));
+  for (const [id, token] of JSON.parse(store.getItem('grabbifier-accounts') ?? '[]')) accounts.set(id, { token, limits: null, slowdown: 0 });
   const isApi = url => {
     try { const u = new URL(url, location.href); return u.origin === location.origin && u.pathname.startsWith('/api/'); }
     catch { return false; }
@@ -16,13 +28,13 @@
     return open.apply(this, arguments);
   };
   XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
-    if (/^authorization$/i.test(name) && isApi(xhrUrls.get(this))) token = value;
+    if (/^authorization$/i.test(name) && isApi(xhrUrls.get(this))) signedIn(value);
     return setRequestHeader.apply(this, arguments);
   };
   window.fetch = function (input, init) {
     try {
       const auth = new Headers(init?.headers ?? input?.headers).get('authorization');
-      if (auth && isApi(input?.url ?? input)) token = auth;
+      if (auth && isApi(input?.url ?? input)) signedIn(auth);
     } catch { /* never break Discord's own request */ }
     return realFetch.apply(this, arguments);
   };
@@ -44,36 +56,35 @@
     }
   }
 
-  // Wait only as long as Discord's rate-limit headers ask. Without headers, use the fixed pause. Each refusal adds a delay, and each success takes a little back.
-  let limits = null, slowdown = 0;
-  const pause = fixed => {
+  // Wait only as long as Discord's rate-limit headers ask. Without headers, use the fixed pause. Each refusal adds a delay, and each success takes a little back. Kept per account.
+  const pause = (fixed, { limits, slowdown } = current) => {
     const left = limits?.get('x-ratelimit-remaining'), reset = Number(limits?.get('x-ratelimit-reset-after'));
     const wait = left == null || !(reset >= 0) ? fixed : Number(left) > 0 ? 250 : Math.max(250, reset * 1000);
     return sleep(wait + slowdown);
   };
 
-  async function api(method, path) {
+  async function api(method, path, account = current) {
     for (let failures = 0; ;) {
       job.signal.throwIfAborted();
-      if (!token) throw new Error('Not connected yet. Log in, reload this Discord tab and try again.');
+      if (!account) throw new Error('Not connected yet. Log in, reload this Discord tab and try again.');
       let res;
       try {
-        res = await realFetch(`/api/v9${path}`, { method, headers: { Authorization: token }, signal: job.signal });
+        res = await realFetch(`/api/v9${path}`, { method, headers: { Authorization: account.token }, signal: job.signal });
       } catch (err) {
         job.signal.throwIfAborted();
         if (++failures > 5) throw err;
         await sleep(2000 * failures);
         continue;
       }
-      limits = res.headers;
-      if (res.ok && res.status !== 202) slowdown *= 0.97;
+      account.limits = res.headers;
+      if (res.ok && res.status !== 202) account.slowdown *= 0.97;
       if (res.status === 204) return null;
       const body = await res.json().catch(() => null);
       if (res.status === 429 || res.status === 202) { // slow down, or search index still being built
         const seconds = body?.retry_after || Number(res.headers.get('retry-after')) || 3;
         if (res.status === 429) {
-          slowdown += 500;
-          console.info(`Grabbifier: Discord asked to wait ${seconds}s (${res.headers.get('x-ratelimit-scope') ?? 'no scope'}), extra delay now ${Math.round(slowdown)}ms`);
+          account.slowdown += 500;
+          console.info(`Grabbifier: Discord asked to wait ${seconds}s (${res.headers.get('x-ratelimit-scope') ?? 'no scope'}), extra delay now ${Math.round(account.slowdown)}ms`);
         }
         await sleep(seconds * 1000 + 250);
       } else if (res.status >= 500 && ++failures <= 5) {
@@ -86,15 +97,15 @@
     }
   }
 
-  const search = (scope, params) => api('GET',
+  const search = (scope, params, account) => api('GET',
     `/${scope.dm ? 'channels' : 'guilds'}/${scope.id}/messages/search?` +
-    new URLSearchParams({ include_nsfw: true, sort_by: 'timestamp', ...params }));
+    new URLSearchParams({ include_nsfw: true, sort_by: 'timestamp', ...params }), account);
 
   // Yields pages of one author's messages. Pages by message ID because offsets stop at 9,975.
-  async function* pages(scope, authorId, order, cursor) {
+  async function* pages(scope, authorId, order, cursor, bounds, account) {
     const key = order === 'asc' ? 'min_id' : 'max_id';
     for (let empty = 0; ;) {
-      const data = await search(scope, { author_id: authorId, sort_order: order, ...(cursor && { [key]: cursor }) });
+      const data = await search(scope, { author_id: authorId, sort_order: order, ...bounds, ...(cursor && { [key]: cursor }) }, account);
       const hits = data.messages.map(group => group.find(m => m.hit) ?? group[0])
         .filter(m => m.author.id === authorId);
       if (!hits.length) {
@@ -110,18 +121,86 @@
       yield { hits, threads: data.threads ?? [], left: data.total_results };
       const ids = hits.map(m => BigInt(m.id));
       cursor = String(ids.reduce((a, b) => ((order === 'asc') === (b > a) ? b : a)));
-      await pause(1500);
+      await pause(1500, account);
+    }
+  }
+
+  // Splits one grab evenly between any number of accounts. Two accounts share a part by reading it from both ends until they meet,
+  // so 2 accounts need no cut, 3 or 4 need one, and so on. An account that finishes early helps with another part, and if one fails the others cover it.
+  async function splitGrab(scope, authorId, after, end, total, team, onPage) {
+    const first = after ?? scope.id; // nothing is older than the server or group itself
+    const parts = Math.ceil(team.length / 2);
+    const cuts = await Promise.all(Array.from({ length: parts - 1 }, async (_, i) => {
+      const account = team[i], wanted = Math.round(total * 2 * (i + 1) / team.length);
+      // Ask for that message by position. Discord allows that up to 9,975 from either end.
+      const fromEnd = wanted > total / 2, offset = fromEnd ? total - wanted : wanted;
+      if (offset <= 9975) {
+        const { messages } = await search(scope, { author_id: authorId, min_id: first, max_id: end, sort_order: fromEnd ? 'desc' : 'asc', offset }, account);
+        const found = messages[0]?.find(m => m.hit) ?? messages[0]?.[0];
+        await pause(1500, account);
+        if (found) return BigInt(found.id);
+      }
+      // Otherwise narrow the date down by counting.
+      let low = BigInt(first), high = BigInt(end), cut;
+      for (let step = 0; step < 12; step++) {
+        cut = (low + high) / 2n;
+        const { total_results: older } = await search(scope, { author_id: authorId, min_id: first, max_id: String(cut) }, account);
+        if (Math.abs(older - wanted) <= Math.max(25, total * 0.03)) break;
+        if (older < wanted) low = cut; else high = cut;
+        await pause(1500, account);
+      }
+      return cut;
+    }));
+    cuts.sort((a, b) => (a < b ? -1 : 1));
+    // Still to grab in each part: the IDs between low and high.
+    const todo = Array.from({ length: parts }, (_, i) => ({
+      low: i ? cuts[i - 1] - 1n : BigInt(first), high: cuts[i] ?? BigInt(end), up: false, down: false, done: false }));
+
+    const walk = async (account, part, up) => {
+      for await (const page of pages(scope, authorId, up ? 'asc' : 'desc', String(up ? part.low : part.high), null, account)) {
+        const hits = page.hits.filter(m => BigInt(m.id) > part.low && BigInt(m.id) < part.high);
+        for (const { id } of hits) {
+          if (up) part.low = BigInt(id) > part.low ? BigInt(id) : part.low;
+          else part.high = BigInt(id) < part.high ? BigInt(id) : part.high;
+        }
+        if (hits.length) onPage({ ...page, hits });
+        if (part.done || hits.length < page.hits.length) break;
+      }
+      part.done = true;
+    };
+    let working = team, failure;
+    const work = async account => {
+      for (;;) {
+        const open = todo.filter(p => !p.done);
+        const part = open.find(p => !p.up && !p.down) ?? open.find(p => !p.up || !p.down);
+        if (!part) return;
+        const side = part.up ? 'down' : 'up';
+        part[side] = true;
+        try { await walk(account, part, side === 'up'); }
+        catch (err) {
+          job.signal.throwIfAborted();
+          failure = err;
+          working = working.filter(a => a !== account);
+          return;
+        } finally { part[side] = false; }
+      }
+    };
+    while (todo.some(p => !p.done)) { // again if the only accounts on a part failed after the others had finished
+      if (!working.length) throw failure;
+      await Promise.all(working.map(work));
     }
   }
 
   // One-to-one DMs: reading the history gives 100 messages per request, and search only 25.
-  async function* dmPages(scope, authorId) {
-    for (let after = '0'; ;) {
+  async function* dmPages(scope, authorId, after = '0', end) {
+    for (;;) {
       const messages = await api('GET', `/channels/${scope.id}/messages?limit=100&after=${after}`);
       if (!messages.length) return;
       messages.sort((a, b) => (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
-      const hits = messages.filter(m => m.author.id === authorId);
+      const inRange = messages.filter(m => !end || BigInt(m.id) < BigInt(end));
+      const hits = inRange.filter(m => m.author.id === authorId);
       if (hits.length) yield { hits, threads: [] };
+      if (inRange.length < messages.length) return;
       after = messages.at(-1).id;
       await pause(1000);
     }
@@ -129,7 +208,8 @@
 
   const nameOf = u => u.global_name ? `${u.global_name} (${u.username})` : u.username;
   const dmName = c => c.name || c.recipients.map(nameOf).join(', ') || 'Unnamed group';
-  const snowflakeNow = () => String(BigInt(Date.now() - 1420070400000) << 22n);
+  // The message ID Discord would give something sent at this time.
+  const snowflakeAt = ms => String(BigInt(Math.max(0, ms - 1420070400000)) << 22n);
   const UNDELETABLE = new Set([1, 2, 3, 4, 5, 21]); // system messages, per Discord's message type table
 
   // ---- Panel ----
@@ -195,6 +275,7 @@
     nav button[aria-selected=true] { background: var(--gold); color: var(--ink); font-weight: 650; }
     section { padding: 16px; display: flex; flex-direction: column; gap: 12px; overflow: auto; }
     label.field { font-size: 13px; font-weight: 600; margin-bottom: -6px; }
+    label.check { display: flex; gap: 10px; align-items: center; font-size: 13px; }
     .row { display: flex; gap: 8px; } .row > * { flex: 1; min-width: 0; padding: 8px; font-size: 13px; }
     #list { max-height: 236px; overflow: auto; background: var(--field); border: 1px solid var(--line); border-radius: 12px; padding: 6px; flex: none; }
     #list label { display: flex; gap: 10px; align-items: center; padding: 8px; border-radius: 8px; cursor: pointer; overflow-wrap: anywhere; } #list label:hover { background: #31343c; }
@@ -233,10 +314,17 @@
   const people = h('select', { ariaLabel: 'Recent people', hidden: true });
   const pick = h('button', { textContent: 'Pick from chat' });
   const save = h('button', { className: 'main', textContent: 'Grab their messages', disabled: true });
+  const from = h('input', { type: 'date', ariaLabel: 'From date (optional)' });
+  const to = h('input', { type: 'date', ariaLabel: 'To date (optional)' });
+  const split = h('input', { type: 'checkbox', checked: true });
+  const splitNote = h('span');
 
   const collectTab = h('section', { id: 'collect' },
     h('label', { className: 'field', htmlFor: 'person', textContent: 'Exact username or user ID' }), person,
-    h('div', { className: 'row' }, recent, people, pick), save);
+    h('div', { className: 'row' }, recent, people, pick),
+    h('label', { className: 'field', textContent: 'From / to date (optional, UTC)' }),
+    h('div', { className: 'row' }, from, to),
+    h('label', { className: 'check' }, split, splitNote), save);
   const deleteTab = h('section', { id: 'delete', hidden: true },
     list, count, confirmBox);
   const tabs = [['Grab messages', collectTab], ['Delete mine', deleteTab]].map(([textContent, section]) => {
@@ -268,18 +356,23 @@
   const resetConfirm = () => { counted = null; confirmBox.hidden = true; confirmText.value = ''; refresh(); };
   function refresh() {
     const busy = Boolean(job);
-    for (const el of [count, recent, people, pick, person, confirmText, ...boxes()]) el.disabled = busy;
+    for (const el of [count, recent, people, pick, person, from, to, confirmText, ...boxes()]) el.disabled = busy;
     del.disabled = busy || !counted || confirmText.value.trim() !== 'DELETE';
     save.disabled = busy || !person.value.trim();
+    split.disabled = busy;
+    split.hidden = accounts.size < 2;
+    splitNote.textContent = accounts.size < 2 ? '1 account linked. To go faster, switch to your other accounts in Discord. Each one links itself.' :
+      `${accounts.size} accounts linked. Each grabs about ${accounts.size === 2 ? 'half' : `1/${accounts.size}`}.`;
     stop.hidden = !busy;
     panel.classList.toggle('busy', busy);
   }
   confirmText.oninput = person.oninput = refresh;
+  refresh();
 
   async function run(task) {
     if (job) return;
     job = new AbortController();
-    slowdown = 0;
+    for (const account of accounts.values()) account.slowdown = 0;
     refresh();
     try { await task(); }
     catch (err) { say(err.message); }
@@ -320,7 +413,7 @@
     const chosen = boxes().filter(b => b.checked && b.scope).map(b => b.scope);
     if (!chosen.length) return say('Tick at least one server or DM first.');
     const me = await api('GET', '/users/@me');
-    const before = snowflakeNow(); // anything sent after this count is left alone
+    const before = snowflakeAt(Date.now()); // anything sent after this count is left alone
     const scopes = [], problems = [];
     for (const [i, scope] of chosen.entries()) {
       say(`Counting ${i + 1} of ${chosen.length}: ${scope.name}`);
@@ -530,44 +623,91 @@
       .filter(Boolean).join('\n') || '[System message or no text]';
   };
 
+  // The message a reply answers, using only what Discord already sent, so it costs no extra requests.
+  const replyOf = (m, guild) => {
+    const { channel_id: channel, message_id: id } = m.message_reference ?? {};
+    if (m.type !== 19 || !id) return;
+    const original = m.referenced_message; // null: deleted. Missing: Discord did not look it up.
+    if (original === null) return { text: 'a deleted message' };
+    return { id: BigInt(id), text: original && `${nameOf(original.author)}: ${messageText(original)}`, url: `https://discord.com/channels/${guild}/${channel}/${id}` };
+  };
+
   save.onclick = () => run(async () => {
+    if (from.value && to.value && from.value > to.value) throw new Error('The "from" date is after the "to" date.');
+    const after = from.value ? snowflakeAt(from.valueAsNumber) : undefined;
+    const end = to.value ? snowflakeAt(to.valueAsNumber + 86400000) : undefined; // includes the whole "to" day
+    const range = from.value || to.value ? ` (${from.value || 'start'} to ${to.value || 'now'})` : '';
     const chat = openChat(), scope = await scopeOf(chat);
     const target = await findPerson(person.value.trim(), chat, scope);
     const channels = new Map();
     if (!scope.dm) for (const c of await api('GET', `/guilds/${scope.id}/channels`)) channels.set(c.id, c.name);
     const entries = [];
-    let problem = '';
+    let problem = '', team = null, solo = '';
     try {
       const recentPages = [{ at: Date.now(), count: 0 }]; // the time left follows the last 20 pages
       let total = 0;
-      for await (const { hits, threads, left } of scope.recipients?.length === 1 ? dmPages(scope, target.id) : pages(scope, target.id, 'asc')) {
+      const add = ({ hits, threads, left }) => {
         total ||= left ?? 0;
         target.name = nameOf(hits[0].author);
         for (const t of threads) channels.set(t.id, t.name);
         for (const m of hits) entries.push({
+          id: BigInt(m.id),
           time: new Date(m.timestamp).toLocaleString(),
           place: scope.dm ? '' : `#${channels.get(m.channel_id) ?? m.channel_id}`,
           text: messageText(m),
+          reply: replyOf(m, scope.dm ? '@me' : scope.id),
           url: `https://discord.com/channels/${scope.dm ? '@me' : scope.id}/${m.channel_id}/${m.id}`,
         });
         recentPages.push({ at: Date.now(), count: entries.length });
         if (recentPages.length > 21) recentPages.shift();
         const [from] = recentPages;
         const minutes = Math.ceil((Date.now() - from.at) / (entries.length - from.count) * (total - entries.length) / 60000);
-        say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}…` +
+        say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}${team ? ` with ${team.length} accounts` : ''}…${solo}` +
           (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left. Stop saves what you have so far.` : ''), total ? entries.length / total : undefined);
+      };
+      const oneToOne = scope.recipients?.length === 1; // other accounts cannot see these
+      if (accounts.size > 1 && split.checked && !oneToOne) {
+        // Every account must see the same messages, or its share would have silent gaps.
+        const main = current;
+        const stopAt = end ?? snowflakeAt(Date.now());
+        say(`Checking ${accounts.size} accounts…`);
+        const counts = await Promise.all([...accounts].map(async ([id, account]) => {
+          try {
+            return [account, (await search(scope, { author_id: target.id, max_id: stopAt, ...(after && { min_id: after }) }, account)).total_results];
+          } catch (err) {
+            if (account === main) throw err;
+            if (err.status === 401) { accounts.delete(id); remember(); } // logged out
+            return [account, -1];
+          }
+        }));
+        job.signal.throwIfAborted();
+        total = counts.find(([account]) => account === main)[1];
+        const able = counts.filter(([, count]) => count >= total).map(([account]) => account);
+        const left = counts.length - able.length;
+        if (left) solo = `\n${left} of ${counts.length} accounts not used: logged out, or cannot see all of these messages.`;
+        if (able.length > 1 && total) {
+          team = able;
+          await splitGrab(scope, target.id, after, stopAt, total, team, add);
+        }
       }
+      if (!team) for await (const page of oneToOne ? dmPages(scope, target.id, after, end) : pages(scope, target.id, 'asc', after, end && { max_id: end })) add(page);
     } catch (err) {
       problem = err.message; // keep what was collected so far
+      if (team) problem += ' Messages from parts of the period are missing.';
     }
-    if (!entries.length) return say(problem || `No messages from ${target.name} found in ${scope.name}.`);
+    entries.sort((a, b) => (a.id < b.id ? -1 : 1));
+    const grabbed = new Map(entries.map(e => [e.id, e.text]));
+    for (const { reply } of entries) {
+      if (reply) reply.text ??= grabbed.has(reply.id) ? `${target.name}: ${grabbed.get(reply.id)}` : 'a message Discord did not include';
+    }
+    if (!entries.length) return say(problem || `No messages from ${target.name} found in ${scope.name}${range}.`);
     const note = problem ? `\nIncomplete: ${problem}` : '';
-    const blob = await makeDocx(`Messages from ${target.name}`,
-      `${scope.name}\n${entries.length.toLocaleString()} messages, oldest first. Saved ${new Date().toLocaleString()}.${note}`, entries);
+    const blob = makeRtf(`Messages from ${target.name}`,
+      `${scope.name}${range}\n${entries.length.toLocaleString()} messages, oldest first. Saved ${new Date().toLocaleString()}.${note}`, entries);
     const url = URL.createObjectURL(blob);
-    h('a', { href: url, download: `${target.name} - ${scope.name}`.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) + '.docx' }).click();
+    h('a', { href: url, download: `${target.name} - ${scope.name}${range}`.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120) + '.rtf' }).click();
     setTimeout(() => URL.revokeObjectURL(url), 60000);
-    say(`Grabbed ${entries.length.toLocaleString()} messages to your downloads.${note}`);
+    say(`Grabbed ${entries.length.toLocaleString()} messages to your downloads.${solo}${note}`);
   });
 
   person.onkeydown = e => { if (e.key === 'Enter' && !save.disabled) save.click(); };

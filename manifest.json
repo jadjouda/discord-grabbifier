@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Discord Grabbifier",
-  "version": "1.4.2",
-  "description": "Grab one person's Discord messages into a Word document, or delete your own.",
+  "version": "1.7.0",
+  "description": "Grab one person's Discord messages into a document, or delete your own.",
   "minimum_chrome_version": "111",
   "content_scripts": [
     {
@@ -10,7 +10,7 @@
         "https://discord.com/*"
       ],
       "js": [
-        "docx.js",
+        "rtf.js",
         "content.js"
       ],
       "run_at": "document_start",

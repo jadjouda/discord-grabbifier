@@ -5,6 +5,7 @@ Update: replace this folder, click the reload arrow in chrome://extensions, then
 
 - Discord does not allow automating a personal account and may ban accounts that do it.
 - Deletion is permanent.
+- Faster with more accounts: use Discord's "Switch Accounts" to switch to each one once. Each links itself and stays linked until you close the tab. Server and group grabs are then split evenly between them into one document. Every linked account is at risk of a ban.
 - Keep the Discord tab open and visible while it works.
 - If a username isn't found, use the ID: Discord Settings > Advanced > Developer Mode, then right-click the person > Copy User ID.
-- Your Discord login is sent only to discord.com and is never saved.
+- Your Discord logins are sent only to discord.com. Linked ones are kept in that tab's own storage, which the browser clears when the tab closes.

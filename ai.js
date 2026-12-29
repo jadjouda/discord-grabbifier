@@ -31,7 +31,7 @@ var DMT_ai = (() => {
     });
     return out.map(({ first, last, text }, i) => [`AI part ${two(i + 1)} of ${two(out.length)}.txt`,
       `${title}\nPart ${i + 1} of ${out.length}: messages ${first} to ${last} of ${entries.length}, oldest first.\n` +
-      'Each message starts with its number in brackets, then the local time. "↳ in reply to" shows the message it answered.\n' +
+      'Each message starts with its number in brackets, then the local time. "↳ in reply to" shows the message it answered. If that says "not loaded", ask for the conversation around it.\n' +
       `To see the conversation around some messages, give the user their numbers on one line in exactly this form, to paste into Grabbifier: G-${code}: 12, 40, 97\n${DATA}\n${text}`]);
   };
 

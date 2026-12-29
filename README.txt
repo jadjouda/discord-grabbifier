@@ -11,3 +11,4 @@ Update: after the files in this folder change, click the Grabbifier icon once. I
 - Your Discord logins are sent only to discord.com. Linked ones are kept in that tab's own storage, which the browser clears when the tab closes.
 - Each grab saves two files: an .rtf to read, and an "AI" .txt (or a .zip of parts when it is long) to upload to an AI chat.
 - To see the conversation around some messages, paste the AI's numbers into Get context, like G-KXQT: 12, 40, 97. This works in the browser that made the grab.
+- Server search does not include the messages someone replied to. Tick "Load the messages they replied to" to fetch them after the grab. It adds many requests.

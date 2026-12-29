@@ -385,6 +385,7 @@
   const to = h('input', { type: 'date', ariaLabel: 'To date (optional)' });
   const split = h('input', { type: 'checkbox', checked: true });
   const splitNote = h('span');
+  const replies = h('input', { type: 'checkbox' });
   const accountList = h('ul', { ariaLabel: 'Linked accounts' });
 
   const collectTab = h('section', { id: 'collect' },
@@ -392,6 +393,7 @@
     h('div', { className: 'row' }, recent, people, pick),
     h('label', { className: 'field', textContent: 'From / to (optional)' }),
     h('div', { className: 'row' }, from, to),
+    h('label', { className: 'check' }, replies, 'Load the messages they replied to (slower)'),
     h('label', { className: 'check' }, split, splitNote), accountList, save);
   const numbers = h('textarea', { id: 'numbers', placeholder: 'G-KXQT: 12, 40, 97', spellcheck: false });
   const around = h('button', { className: 'main', textContent: 'Get messages around them', disabled: true });
@@ -429,7 +431,7 @@
   const resetConfirm = () => { counted = null; confirmBox.hidden = true; confirmText.value = ''; refresh(); };
   function refresh() {
     const busy = Boolean(job);
-    for (const el of [count, recent, people, pick, person, from, to, numbers, confirmText, ...boxes()]) el.disabled = busy;
+    for (const el of [count, recent, people, pick, person, from, to, replies, numbers, confirmText, ...boxes()]) el.disabled = busy;
     del.disabled = busy || !counted || confirmText.value.trim() !== 'DELETE';
     save.disabled = busy || !person.value.trim();
     around.disabled = busy || !numbers.value.trim();
@@ -744,7 +746,7 @@
       .filter(Boolean).join('\n') || '[System message or no text]';
   };
 
-  // The message a reply answers, using only what Discord already sent, so it costs no extra requests.
+  // The message a reply answers, as far as Discord sent it. DM history includes it. Server search does not.
   const replyOf = (m, guild) => {
     const { channel_id: channel, message_id: id } = m.message_reference ?? {};
     if (m.type !== 19 || !id) return;
@@ -752,6 +754,43 @@
     if (original === null) return { text: 'a deleted message' };
     return { id: BigInt(id), text: original && `${nameOf(original.author)}: ${messageText(original)}`, url: `https://discord.com/channels/${guild}/${channel}/${id}` };
   };
+
+  // Fetches the replied-to messages that are still missing. Each request reads 100 messages, so originals close together share one.
+  async function loadOriginals(entries) {
+    const missing = new Map(); // channel ID -> message ID -> the replies waiting for it
+    for (const { reply } of entries) {
+      if (!reply || reply.text) continue;
+      const channel = reply.url.split('/').at(-2);
+      if (!missing.has(channel)) missing.set(channel, new Map());
+      const waiting = missing.get(channel);
+      waiting.set(reply.id, [...(waiting.get(reply.id) ?? []), reply]);
+    }
+    const total = [...missing.values()].reduce((sum, waiting) => sum + waiting.size, 0);
+    let done = 0;
+    for (const [channel, waiting] of missing) {
+      const ids = [...waiting.keys()].sort((a, b) => (a < b ? -1 : 1));
+      while (ids.length) {
+        say(`Loading replied-to messages: ${done.toLocaleString()} of ${total.toLocaleString()}…\nStop skips the rest and saves.`, done / total);
+        let messages;
+        try {
+          messages = await api('GET', `/channels/${channel}/messages?limit=100&after=${ids[0] - 1n}`);
+        } catch (err) {
+          if (![403, 404].includes(err.status)) throw err;
+          done += ids.length; // no access to this channel any more
+          break;
+        }
+        const byId = new Map(messages.map(m => [BigInt(m.id), m]));
+        // Discord returned everything up to here, so an original that is not among them was deleted.
+        const upTo = messages.length < 100 ? null : [...byId.keys()].reduce((a, b) => (b > a ? b : a));
+        while (ids.length && (upTo === null || ids[0] <= upTo)) {
+          const id = ids.shift(), m = byId.get(id);
+          for (const reply of waiting.get(id)) reply.text = m ? `${nameOf(m.author)}: ${messageText(m)}` : 'a deleted message';
+          done++;
+        }
+        await pause(1000);
+      }
+    }
+  }
 
   const fileName = name => name.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 120);
   const download = (blob, name) => {
@@ -857,9 +896,12 @@
     for (const a of accounts.values()) a.busy = false;
     entries.sort((a, b) => (a.id < b.id ? -1 : 1));
     const grabbed = new Map(entries.map(e => [e.id, e.text]));
-    for (const { reply } of entries) {
-      if (reply) reply.text ??= grabbed.has(reply.id) ? `${target.name}: ${grabbed.get(reply.id)}` : 'a message Discord did not include';
+    for (const { reply } of entries) if (reply && grabbed.has(reply.id)) reply.text ??= `${target.name}: ${grabbed.get(reply.id)}`;
+    if (replies.checked && !job.signal.aborted) {
+      try { await loadOriginals(entries); }
+      catch (err) { problem = [problem, `Some replied-to messages are missing: ${err.message}`].filter(Boolean).join(' '); }
     }
+    for (const { reply } of entries) if (reply) reply.text ??= 'a message that was not loaded';
     if (!entries.length) return say(problem || `No messages from ${target.name} found in ${scope.name}${range}.`);
     const note = problem ? `\nIncomplete: ${problem}` : '';
     const blob = makeRtf(`Messages from ${target.name}`,
@@ -928,7 +970,7 @@
         for (const m of messages) {
           if (BigInt(m.id) <= block.last) continue;
           const reply = replyOf(m, '');
-          if (reply) reply.text ??= 'a message Discord did not include';
+          if (reply) reply.text ??= 'a message that was not loaded';
           block.text += ai.line({ id: m.id, n: grab.numberOf.get(m.id), who: nameOf(m.author), place: grab.places.get(channel), text: messageText(m), reply }, block.seen);
           block.last = BigInt(m.id);
         }

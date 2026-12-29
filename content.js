@@ -263,8 +263,8 @@
     header::after { content: ''; position: absolute; inset: auto 0 0; height: 8px; background: repeating-linear-gradient(-45deg, var(--ink) 0 10px, var(--gold) 10px 20px); }
     header svg { position: absolute; left: 18px; top: 0; width: 72px; height: 72px; overflow: visible; }
     header .left, header .right { transform-box: view-box; transform-origin: 64px 36px; }
-    .busy header svg { animation: drop 1.4s ease-in-out infinite; }
-    .busy header .left { animation: gripLeft 1.4s ease-in-out infinite; } .busy header .right { animation: gripRight 1.4s ease-in-out infinite; }
+    header svg { --beat: 2.8s; animation: drop var(--beat) ease-in-out infinite; } .busy header svg { --beat: 1.2s; }
+    header .left { animation: gripLeft var(--beat) ease-in-out infinite; } header .right { animation: gripRight var(--beat) ease-in-out infinite; }
     @keyframes drop { 0%, 100% { transform: translateY(-14px); } 50% { transform: none; } }
     @keyframes gripLeft { 0%, 100% { transform: rotate(14deg); } 50% { transform: none; } }
     @keyframes gripRight { 0%, 100% { transform: rotate(-14deg); } 50% { transform: none; } }
@@ -286,7 +286,7 @@
     #status { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; color: #f4f4f6; max-height: 130px; overflow: auto; }
     progress { width: 100%; height: 10px; appearance: none; border-radius: 5px; overflow: hidden; }
     progress::-webkit-progress-bar { background: #0f1013; } progress::-webkit-progress-value { background: repeating-linear-gradient(-45deg, #e0a800 0 8px, var(--gold) 8px 16px); transition: width .3s; }
-    @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+    @media (prefers-reduced-motion: reduce) { *:not(header svg, header svg *) { animation: none !important; transition: none !important; } }
   `);
   root.adoptedStyleSheets = [css];
 
@@ -322,7 +322,7 @@
   const collectTab = h('section', { id: 'collect' },
     h('label', { className: 'field', htmlFor: 'person', textContent: 'Exact username or user ID' }), person,
     h('div', { className: 'row' }, recent, people, pick),
-    h('label', { className: 'field', textContent: 'From / to date (optional, UTC)' }),
+    h('label', { className: 'field', textContent: 'From / to (optional)' }),
     h('div', { className: 'row' }, from, to),
     h('label', { className: 'check' }, split, splitNote), save);
   const deleteTab = h('section', { id: 'delete', hidden: true },
@@ -634,8 +634,8 @@
 
   save.onclick = () => run(async () => {
     if (from.value && to.value && from.value > to.value) throw new Error('The "from" date is after the "to" date.');
-    const after = from.value ? snowflakeAt(from.valueAsNumber) : undefined;
-    const end = to.value ? snowflakeAt(to.valueAsNumber + 86400000) : undefined; // includes the whole "to" day
+    const after = from.value ? snowflakeAt(new Date(`${from.value}T00:00`)) : undefined;
+    const end = to.value ? snowflakeAt(new Date(`${to.value}T24:00`)) : undefined; // includes the whole "to" day
     const range = from.value || to.value ? ` (${from.value || 'start'} to ${to.value || 'now'})` : '';
     const chat = openChat(), scope = await scopeOf(chat);
     const target = await findPerson(person.value.trim(), chat, scope);
@@ -663,7 +663,7 @@
         const [from] = recentPages;
         const minutes = Math.ceil((Date.now() - from.at) / (entries.length - from.count) * (total - entries.length) / 60000);
         say(`Grabbed ${entries.length.toLocaleString()} ${total ? `of about ${total.toLocaleString()} ` : ''}messages from ${target.name}${team ? ` with ${team.length} accounts` : ''}…${solo}` +
-          (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left. Stop saves what you have so far.` : ''), total ? entries.length / total : undefined);
+          (entries.length >= 100 && minutes > 0 ? `\nAbout ${minutes} min left` : ''), total ? entries.length / total : undefined);
       };
       const oneToOne = scope.recipients?.length === 1; // other accounts cannot see these
       if (accounts.size > 1 && split.checked && !oneToOne) {

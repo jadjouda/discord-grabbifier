@@ -1,7 +1,7 @@
 DISCORD GRABBIFIER
 
 Install: open chrome://extensions, turn on Developer mode, click "Load unpacked" and choose this folder. Reload discord.com.
-Update: replace this folder, click the reload arrow in chrome://extensions, then reload discord.com.
+Update: after the files in this folder change, click the Grabbifier icon once. It reloads itself and Discord.
 
 - Discord does not allow automating a personal account and may ban accounts that do it.
 - Deletion is permanent.
